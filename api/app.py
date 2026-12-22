@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, HttpUrl, Field
 from typing import Literal
 from functools import lru_cache, wraps
+from concurrent.futures import Future
 from fastapi.responses import FileResponse, JSONResponse, Response
 from api.migrations.schema import migrate, maildir_identity
 from api.services.routing import DOMAIN_FIELDS, normalize_domain, normalize_address, normalize_local, publish, config_hash, applied_state, AppliedStateSnapshot, recipient_policy
@@ -1344,24 +1345,28 @@ def _require_mail_read(value, message_id=None):
         raise HTTPException(403, "missing mail.read project grant")
 
 
-def _visible_domains(rows, value):
+def _visible_domain_projects(value):
     if admin_ok(value):
-        return rows
+        return None
     scopes = key_scopes(value) or ()
     if any(key_has_global_scope(value, scope) for scope in scopes):
-        return rows
+        return None
     key = _key_row(value)
     if not key:
-        return []
+        return set()
     c = db()
     try:
-        allowed = {row["project_id"] for row in c.execute(
+        return {row["project_id"] for row in c.execute(
             """select g.project_id,g.scopes from api_key_grants g join projects p on p.id=g.project_id
                where g.key_id=? and p.enabled=1""", (key["id"],))
             if scopes.intersection(str(row["scopes"]).split(","))}
     finally:
         c.close()
-    return [row for row in rows if row.get("project_id") in allowed]
+
+
+def _visible_domains(rows, value):
+    projects = _visible_domain_projects(value)
+    return rows if projects is None else [row for row in rows if row.get("project_id") in projects]
 
 
 def _require_sender_project(sender, project_id, api_key=None):
@@ -1702,20 +1707,20 @@ def _domain_public(row: dict, *, routing_snapshot=None, observed_checks=None, av
 
 
 
-def _domain_public_rows(*, summary=False, availability_key=None) -> list[dict]:
+def _domain_public_rows(*, summary=False, availability=False, visible_projects=None) -> list[dict]:
     # One database snapshot and routing evidence set for the complete list.
     c = db()
     try:
         c.execute("BEGIN")
         columns = "*"
-        if availability_key is not None:
+        if availability:
             columns = ",".join((*DOMAIN_FIELDS, "project_id", "registration_enabled", "registration_random_subdomain_depth"))
         rows = [dict(row) for row in c.execute(f"SELECT {columns} FROM mail_domains ORDER BY domain")]
-        if availability_key is not None:
-            rows = _visible_domains(rows, availability_key)
-        visible = {row["domain"] for row in rows} if availability_key is not None else None
+        if visible_projects is not None:
+            rows = [row for row in rows if row["project_id"] in visible_projects]
+        visible = {row["domain"] for row in rows} if visible_projects is not None else None
         checks = {}
-        columns = "domain,check_name,status,config_hash,checked_at" if summary or visible is not None else "*"
+        columns = "domain,check_name,status,config_hash,checked_at" if summary or availability else "*"
         for check in c.execute("SELECT " + columns + " FROM domain_checks"):
             if visible is None or check["domain"] in visible:
                 checks.setdefault(check["domain"], []).append(dict(check))
@@ -1723,7 +1728,7 @@ def _domain_public_rows(*, summary=False, availability_key=None) -> list[dict]:
         c.close()
     routing = AppliedStateSnapshot(RUNTIME_DIR)
     items = [_domain_public(row, routing_snapshot=routing, observed_checks=checks.get(row["domain"], []),
-                            availability_only=visible is not None) for row in rows]
+                            availability_only=availability) for row in rows]
     if summary:
         for item in items:
             item["dns_checks"] = {name: {key: check[key] for key in ("status", "checked_at")}
@@ -1814,12 +1819,44 @@ def _save_domain(data: dict, existing_domain: str | None = None, *, publish_runt
 
 DomainCapability = Literal["receive", "send", "subdomain_receive", "subdomain_send", "registration"]
 DOMAIN_CAPABILITIES = ("receive", "send", "subdomain_receive", "subdomain_send", "registration")
+_availability_lock = threading.Lock()
+_availability_inflight: Future[list[dict]] | None = None
+
+
+def _global_available_domain_rows():
+    """Let overlapping global reads share the same readiness calculation."""
+    global _availability_inflight
+    with _availability_lock:
+        flight = _availability_inflight
+        if flight is None:
+            flight = _availability_inflight = Future()
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        return flight.result()
+    try:
+        result = _domain_public_rows(availability=True)
+    except BaseException as exc:
+        with _availability_lock:
+            _availability_inflight = None
+            flight.set_exception(exc)
+        raise
+    with _availability_lock:
+        _availability_inflight = None
+        flight.set_result(result)
+    return result
 
 
 def _available_domain_rows(x_api_key):
     if not key_ok(x_api_key):
         raise HTTPException(401, "invalid api key")
-    return _domain_public_rows(availability_key=x_api_key)
+    projects = _visible_domain_projects(x_api_key)
+    if projects is None:
+        return _global_available_domain_rows()
+    if not projects:
+        return []
+    return _domain_public_rows(availability=True, visible_projects=projects)
 
 
 def available_domains(capability: DomainCapability = "receive", x_api_key: str | None = None):

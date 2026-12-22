@@ -4,7 +4,9 @@ import shutil
 import time
 import uuid
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -77,6 +79,50 @@ class RegistrationPolicyTests(unittest.TestCase):
             c.close()
         response = self.client.get(path, headers=self.headers)
         self.assertEqual(response.json()["totals"]["registration"], 0)
+
+    def test_overlapping_global_availability_requests_project_once(self):
+        self.domain()
+        projecting = Event()
+        follower_joined = Event()
+        finish = Event()
+        project = app._domain_public_rows
+
+        def blocked_projection(**options):
+            projecting.set()
+            if not finish.wait(5):
+                raise TimeoutError("test did not release the projection")
+            return project(**options)
+
+        with ThreadPoolExecutor(max_workers=2) as pool, \
+             patch.object(app, "_domain_public_rows", side_effect=blocked_projection) as build:
+            leader = pool.submit(app.available_domains, "receive", "fixture")
+            try:
+                self.assertTrue(projecting.wait(5))
+                flight = app._availability_inflight
+                wait_for_result = flight.result
+
+                def follower_result():
+                    follower_joined.set()
+                    return wait_for_result(timeout=5)
+
+                with patch.object(flight, "result", side_effect=follower_result):
+                    follower = pool.submit(app.available_domains_summary, "fixture")
+                    self.assertTrue(follower_joined.wait(5))
+                    finish.set()
+                    self.assertEqual(leader.result(timeout=5)["total"], 1)
+                    self.assertEqual(follower.result(timeout=5)["totals"]["receive"], 1)
+                build.assert_called_once_with(availability=True)
+                self.assertEqual(app.available_domains_summary("fixture")["totals"]["receive"], 1)
+                self.assertEqual(build.call_count, 2)
+            finally:
+                finish.set()
+
+    def test_failed_availability_projection_leaves_no_inflight_result(self):
+        self.domain()
+        with patch.object(app, "_domain_public_rows", side_effect=RuntimeError("fixture")):
+            with self.assertRaisesRegex(RuntimeError, "fixture"):
+                app.available_domains("receive", "fixture")
+        self.assertEqual(app.available_domains("receive", "fixture")["total"], 1)
 
     def test_disabled_registration_preserves_receive_and_dns_readiness(self):
         before = self.domain()
