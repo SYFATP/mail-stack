@@ -57,6 +57,27 @@ class RegistrationPolicyTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return response.json()["items"]
 
+    def test_availability_summary_matches_lists_and_reads_current_evidence(self):
+        self.domain()
+        path = "/api/v1/domains/available/summary"
+        self.assertEqual(self.client.get(path).status_code, 401)
+        expected = {capability: len(self.available(capability)) for capability in app.DOMAIN_CAPABILITIES}
+        with patch.object(app, "_domain_public_rows", wraps=app._domain_public_rows) as project:
+            response = self.client.get(path, headers=self.headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {"totals": expected})
+            project.assert_called_once()
+        self.assertEqual(expected["registration"], 1)
+
+        c = app.db()
+        try:
+            with c:
+                c.execute("UPDATE domain_checks SET checked_at=0 WHERE check_name='mx'")
+        finally:
+            c.close()
+        response = self.client.get(path, headers=self.headers)
+        self.assertEqual(response.json()["totals"]["registration"], 0)
+
     def test_disabled_registration_preserves_receive_and_dns_readiness(self):
         before = self.domain()
         self.assertEqual(len(self.available("registration")), 1)

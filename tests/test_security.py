@@ -153,6 +153,27 @@ class SecurityTests(unittest.TestCase):
         self.query("update projects set enabled=0 where id=?", (self.A,))
         self.assertEqual(self.client.get(f"/api/v1/messages/{self.msg_a}/raw", headers=self.project).status_code, 403)
 
+    def test_available_domains_and_summary_follow_current_project_visibility(self):
+        app._write_runtime_files()
+        (app.RUNTIME_DIR / "postfix-applied.json").write_text(json.dumps({
+            "generation": (app.RUNTIME_DIR / "routing.current").read_text().strip(),
+            "status": "applied",
+            "applied_at": time.time(),
+        }))
+        for row in app._domain_rows():
+            self.query(
+                "insert into domain_checks values(?,?,?,?,?,?)",
+                (row["domain"], "mx", "passed", app.config_hash(row), time.time(), ""),
+            )
+        path = "/api/v1/domains/available"
+        self.assertEqual(self.client.get(path + "/summary", headers=self.global_read).json()["totals"]["receive"], 3)
+        scoped = self.client.get(path, headers=self.project).json()
+        self.assertEqual([row["domain"] for row in scoped["items"]], ["a.example.test"])
+        self.assertEqual(self.client.get(path + "/summary", headers=self.project).json()["totals"]["receive"], 1)
+        self.query("update mail_domains set project_id=? where domain='a.example.test'", (self.B,))
+        self.assertEqual(self.client.get(path + "/summary", headers=self.project).json()["totals"]["receive"], 0)
+        self.assertEqual(self.client.get(path, headers=self.project).json()["items"], [])
+
     def test_project_snapshot_does_not_follow_domain_reassignment(self):
         self.query("update mail_domains set project_id=? where domain='a.example.test'", (self.B,))
         key_b = self.key("project-b", "mail.read", project=self.B)

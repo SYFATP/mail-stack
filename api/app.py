@@ -9,10 +9,10 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, HttpUrl, Field
 from typing import Literal
-from functools import wraps
+from functools import lru_cache, wraps
 from fastapi.responses import FileResponse, JSONResponse, Response
 from api.migrations.schema import migrate, maildir_identity
-from api.services.routing import normalize_domain, normalize_address, normalize_local, publish, config_hash, applied_state, AppliedStateSnapshot, recipient_policy
+from api.services.routing import DOMAIN_FIELDS, normalize_domain, normalize_address, normalize_local, publish, config_hash, applied_state, AppliedStateSnapshot, recipient_policy
 from api.services.dns_records import select_record
 from api.services.delivery_reports import parse_delivery_report
 from api.providers.brevo import BrevoAPI
@@ -1632,10 +1632,21 @@ def _clean_users(value: list[str] | str | None, domain: str) -> list[str]:
     return out
 
 
-def _domain_public(row: dict, *, routing_snapshot=None, observed_checks=None) -> dict:
+@lru_cache(maxsize=8192)
+def _available_domain_config(values: tuple) -> tuple:
+    # Cache only pure transformations of the exact database values.
+    row = dict(zip(DOMAIN_FIELDS, values))
+    return config_hash(row), tuple(json.loads(row["users"]))
+
+
+def _domain_public(row: dict, *, routing_snapshot=None, observed_checks=None, availability_only=False) -> dict:
     selector = row.get("dkim_selector") or "default"
-    users = json.loads(row["users"]) if isinstance(row.get("users"), str) else row.get("users", [])
-    revision = config_hash(row)
+    if availability_only:
+        revision, cached_users = _available_domain_config(tuple(row[field] for field in DOMAIN_FIELDS))
+        users = list(cached_users)
+    else:
+        users = json.loads(row["users"]) if isinstance(row.get("users"), str) else row.get("users", [])
+        revision = config_hash(row)
     state = routing_snapshot.for_row(row) if routing_snapshot is not None else applied_state(RUNTIME_DIR, row=row)
     if observed_checks is None:
         c = db()
@@ -1646,14 +1657,21 @@ def _domain_public(row: dict, *, routing_snapshot=None, observed_checks=None) ->
     else:
         checks = {r["check_name"]: r for r in observed_checks if r["config_hash"] == revision}
     max_age = max(60, int(os.getenv("DNS_CHECK_MAX_AGE_SECONDS", "3600")))
+    now = time.time()
     passed = lambda name: (checks.get(name, {}).get("status") == "passed"
-                           and 0 <= time.time() - checks[name]["checked_at"] <= max_age)
+                           and 0 <= now - checks[name]["checked_at"] <= max_age)
     enabled = bool(row["enabled"]) and row.get("source_status") not in {"released", "revoked", "expired"}
     routed = state.get("status") == "applied"
-    dkim_ready = (Path("/dkim/keys") / row["domain"] / f"{selector}.private").exists()
     has_recipients = row["receive_mode"] == "catch_all" or bool(users)
     receive_ready = enabled and bool(row["receive_enabled"]) and has_recipients and routed and passed("mx")
-    send_ready = enabled and bool(row["send_enabled"]) and dkim_ready and all(passed(x) for x in ("spf", "dkim", "dmarc", "smtp_submission"))
+    has_send_evidence = enabled and bool(row["send_enabled"]) and all(
+        passed(name) for name in ("spf", "dkim", "dmarc", "smtp_submission")
+    )
+    dkim_ready = (
+        (Path("/dkim/keys") / row["domain"] / f"{selector}.private").exists()
+        if has_send_evidence or not availability_only else False
+    )
+    send_ready = has_send_evidence and dkim_ready
     subdomain_receive_ready = receive_ready and bool(row["receive_subdomains"]) and row["max_subdomain_depth"] > 0 and passed("wildcard_mx")
     registration_ready = (
         receive_ready
@@ -1664,35 +1682,48 @@ def _domain_public(row: dict, *, routing_snapshot=None, observed_checks=None) ->
             or subdomain_receive_ready
         )
     )
-    return {**row, "enabled": bool(row["enabled"]), "users": users,
+    availability = {
+        "domain": row["domain"], "users": users, "receive_mode": row["receive_mode"],
+        "receive_subdomains": bool(row["receive_subdomains"]), "max_subdomain_depth": row["max_subdomain_depth"],
+        "registration_enabled": bool(row.get("registration_enabled", 1)),
+        "registration_random_subdomain_depth": bool(row.get("registration_random_subdomain_depth", 0)),
+        "receive_ready": receive_ready, "send_ready": send_ready,
+        "subdomain_receive_ready": subdomain_receive_ready,
+        "subdomain_send_ready": send_ready and bool(row["receive_subdomains"]) and row["max_subdomain_depth"] > 0,
+        "registration_ready": registration_ready, "generation": state.get("generation"),
+    }
+    if availability_only:
+        return availability
+    return {**row, **availability, "enabled": bool(row["enabled"]),
             "receive_enabled": bool(row["receive_enabled"]), "send_enabled": bool(row["send_enabled"]),
-            "receive_subdomains": bool(row["receive_subdomains"]), "dkim_ready": dkim_ready,
-            "registration_enabled": bool(row.get("registration_enabled", 1)),
-            "registration_random_subdomain_depth": bool(row.get("registration_random_subdomain_depth", 0)),
+            "dkim_ready": dkim_ready,
             "dkim_public_path": f"/opt/mail-stack/dkim/keys/{row['domain']}/{selector}.txt",
-            "config_hash": revision, "generation": state.get("generation"),
-            "routing_status": state.get("status", "pending"), "dns_checks": checks,
-            "receive_ready": receive_ready, "send_ready": send_ready,
-            "subdomain_receive_ready": subdomain_receive_ready,
-            "subdomain_send_ready": send_ready and bool(row["receive_subdomains"]) and row["max_subdomain_depth"] > 0,
-            "registration_ready": registration_ready}
+            "config_hash": revision, "routing_status": state.get("status", "pending"), "dns_checks": checks}
 
 
 
-def _domain_public_rows(*, summary=False) -> list[dict]:
+def _domain_public_rows(*, summary=False, availability_key=None) -> list[dict]:
     # One database snapshot and routing evidence set for the complete list.
     c = db()
     try:
         c.execute("BEGIN")
-        rows = [dict(row) for row in c.execute("SELECT * FROM mail_domains ORDER BY domain")]
+        columns = "*"
+        if availability_key is not None:
+            columns = ",".join((*DOMAIN_FIELDS, "project_id", "registration_enabled", "registration_random_subdomain_depth"))
+        rows = [dict(row) for row in c.execute(f"SELECT {columns} FROM mail_domains ORDER BY domain")]
+        if availability_key is not None:
+            rows = _visible_domains(rows, availability_key)
+        visible = {row["domain"] for row in rows} if availability_key is not None else None
         checks = {}
-        columns = "domain,check_name,status,config_hash,checked_at" if summary else "*"
+        columns = "domain,check_name,status,config_hash,checked_at" if summary or visible is not None else "*"
         for check in c.execute("SELECT " + columns + " FROM domain_checks"):
-            checks.setdefault(check["domain"], []).append(dict(check))
+            if visible is None or check["domain"] in visible:
+                checks.setdefault(check["domain"], []).append(dict(check))
     finally:
         c.close()
     routing = AppliedStateSnapshot(RUNTIME_DIR)
-    items = [_domain_public(row, routing_snapshot=routing, observed_checks=checks.get(row["domain"], [])) for row in rows]
+    items = [_domain_public(row, routing_snapshot=routing, observed_checks=checks.get(row["domain"], []),
+                            availability_only=visible is not None) for row in rows]
     if summary:
         for item in items:
             item["dns_checks"] = {name: {key: check[key] for key in ("status", "checked_at")}
@@ -1781,20 +1812,34 @@ def _save_domain(data: dict, existing_domain: str | None = None, *, publish_runt
         return _domain_public(row) if return_public else row
 
 
-@app.get("/api/v1/domains/available")
-def available_domains(capability: Literal["receive", "send", "subdomain_receive", "subdomain_send", "registration"] = "receive",
-                      x_api_key: str | None = Header(default=None)):
+DomainCapability = Literal["receive", "send", "subdomain_receive", "subdomain_send", "registration"]
+DOMAIN_CAPABILITIES = ("receive", "send", "subdomain_receive", "subdomain_send", "registration")
+
+
+def _available_domain_rows(x_api_key):
     if not key_ok(x_api_key):
         raise HTTPException(401, "invalid api key")
-    items = []
-    for item in _visible_domains(_domain_public_rows(), x_api_key):
-        capability_key = "registration_ready" if capability == "registration" else capability + "_ready"
-        if item[capability_key]:
-            items.append({k: item[k] for k in ("domain", "users", "receive_mode", "receive_subdomains", "max_subdomain_depth",
-                                             "registration_enabled", "registration_random_subdomain_depth",
-                                             "receive_ready", "send_ready", "subdomain_receive_ready", "subdomain_send_ready",
-                                             "registration_ready", "generation")})
+    return _domain_public_rows(availability_key=x_api_key)
+
+
+def available_domains(capability: DomainCapability = "receive", x_api_key: str | None = None):
+    items = [row for row in _available_domain_rows(x_api_key) if row[capability + "_ready"]]
     return {"items": items, "total": len(items), "capability": capability}
+
+
+@app.get("/api/v1/domains/available")
+def available_domains_response(capability: DomainCapability = "receive",
+                               x_api_key: str | None = Header(default=None)):
+    return JSONResponse(available_domains(capability, x_api_key))
+
+
+@app.get("/api/v1/domains/available/summary")
+def available_domains_summary(x_api_key: str | None = Header(default=None)):
+    """Return counts for all five capabilities visible to the authenticated caller."""
+    rows = _available_domain_rows(x_api_key)
+    totals = {capability: sum(row[capability + "_ready"] for row in rows)
+              for capability in DOMAIN_CAPABILITIES}
+    return {"totals": totals}
 
 @app.get("/api/v1/mail-domains")
 def list_mail_domains(ready_only: bool = Query(default=False), x_api_key: str | None = Header(default=None),
