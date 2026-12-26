@@ -5,6 +5,8 @@ import dkim
 from email import policy
 from email.parser import BytesParser, BytesHeaderParser
 from pathlib import Path
+from contextlib import closing
+import stat
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, HttpUrl, Field
@@ -13,7 +15,8 @@ from functools import lru_cache, wraps
 from concurrent.futures import Future
 from fastapi.responses import FileResponse, JSONResponse, Response
 from api.migrations.schema import migrate, maildir_identity
-from api.services.routing import DOMAIN_FIELDS, normalize_domain, normalize_address, normalize_local, publish, config_hash, applied_state, AppliedStateSnapshot, recipient_policy
+from api.services.routing import DOMAIN_FIELDS, normalize_domain, normalize_address, normalize_local, publish, config_hash, applied_state, AppliedStateSnapshot
+from api.services.maildir_scan import MaildirScan
 from api.services.dns_records import select_record
 from api.services.delivery_reports import parse_delivery_report
 from api.providers.brevo import BrevoAPI
@@ -68,9 +71,9 @@ logger = logging.getLogger("mail-api")
 webhook_queue = queue.SimpleQueue()
 _schema_lock = threading.Lock()
 _schema_initialized = False
-_last_cur_scan = 0.0
 _domain_mutation_lock = threading.RLock()
 _mail_store_lock = threading.RLock()
+_mail_cleanup_lock = threading.Lock()
 app = FastAPI(title="mail-api")
 app.add_middleware(AuthenticationRateLimit, database=lambda: db())
 app.add_middleware(
@@ -225,29 +228,48 @@ def _serialized_mail_store(function):
     return wrapped
 
 
-@_serialized_mail_store
-def ingest_once():
-    global _last_cur_scan
-    root = Path("/maildata")
-    if not root.exists(): return 0
+def ingest_once(scan=None, *, include_cur=True):
     if shutil.disk_usage("/app-data").free < 2 * 1024**3:
         return 0
+    if scan is None:
+        scan = MaildirScan(Path("/maildata"))
+    changes, paths = scan.discover(include_cur)
+    count, retry_folders = _ingest_paths(paths) if paths else (0, set())
+    scan.acknowledge(changes, retry_folders)
+    return count
+
+
+def _delivery_domain_owner(c, recipient):
+    # SMTP already evaluated delivery policy. For ownership, preserve the
+    # most-specific managed domain, including disabled child domains.
+    try:
+        domain = normalize_address(recipient).split("@", 1)[1]
+    except ValueError:
+        return None, None
+    labels = domain.split(".")
+    candidates = [".".join(labels[i:]) for i in range(len(labels) - 1)]
+    placeholders = ",".join("?" for _ in candidates)
+    row = c.execute(
+        f"SELECT domain,project_id FROM mail_domains WHERE domain IN ({placeholders}) ORDER BY length(domain) DESC LIMIT 1",
+        candidates,
+    ).fetchone()
+    return (row["domain"], row["project_id"]) if row else (None, None)
+
+
+@_serialized_mail_store
+def _ingest_paths(paths):
+    # Discovery and directory metadata polling do not need the mail-store lock.
+    if shutil.disk_usage("/app-data").free < 2 * 1024**3:
+        return 0, {str(p.parent) for p in paths}
+    with closing(db()) as c:
+        return _index_maildir_paths(c, paths)
+
+
+def _index_maildir_paths(c, paths):
     count = 0
-    c = db()
-    paths = list(root.glob("*/**/Maildir/new/*"))
-    now = time.monotonic()
-    if now - _last_cur_scan >= CUR_SCAN_INTERVAL_SECONDS:
-        # New delivery stays in Maildir/new until a mail client moves it.
-        # Check cur periodically for legacy/unusual delivery paths without
-        # walking the entire historical mailbox on every fast scan.
-        paths += list(root.glob("*/**/Maildir/cur/*"))
-        _last_cur_scan = now
-    # Maildir/cur contains every message forever. The previous implementation
-    # reread and reparsed the whole mailbox on every polling pass, which made
-    # ingest latency grow with total mailbox size. Filter already-indexed
-    # source paths in batches before touching message bytes.
+    retry_folders = set()
     indexed_sources = set()
-    source_values = [str(p) for p in paths if p.is_file() and not p.name.startswith(".")]
+    source_values = [str(p) for p in paths]
     for start in range(0, len(source_values), 500):
         batch = source_values[start:start + 500]
         if not batch:
@@ -260,7 +282,6 @@ def ingest_once():
             ).fetchall()
         )
     for p in paths:
-        if not p.is_file() or p.name.startswith("."): continue
         if str(p) in indexed_sources:
             continue
         identity = maildir_identity(p)
@@ -272,11 +293,16 @@ def ingest_once():
             # A Maildir filename remains the same logical delivery after new -> cur.
             c.execute("update message_deliveries set source_path=? where delivery_key=?", (str(p), delivery_key))
             c.execute("update messages set source_path=? where id=?", (str(p), delivery["message_id"]))
+            c.commit()
             continue
-        raw = p.read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
-        out = Path("/app-data/raw") / f"{digest}.eml"
         try:
+            try:
+                raw = p.read_bytes()
+            except FileNotFoundError:
+                # A concurrent new -> cur rename will dirty the cur folder.
+                continue
+            digest = hashlib.sha256(raw).hexdigest()
+            out = Path("/app-data/raw") / f"{digest}.eml"
             msg = BytesParser(policy=policy.default).parsebytes(raw)
             actual = _resolve_actual_recipient(msg, recipient)
             actual_sender = _resolve_actual_sender(msg)
@@ -301,10 +327,7 @@ def ingest_once():
                        _decoded_header(msg, "Subject"), _decoded_header(msg, "From"), str(out), str(p),
                        actual["actual_recipient"], actual["actual_recipient_source"], RECIPIENT_PARSE_VERSION,
                        actual_sender["actual_sender"], actual_sender["actual_sender_source"], SENDER_PARSE_VERSION))
-            policy_result = recipient_policy(recipient, _domain_rows())
-            managed_domain = policy_result.get("managed_domain")
-            owner = c.execute("select project_id from mail_domains where domain=?", (managed_domain,)).fetchone()
-            project_id = owner["project_id"] if owner else None
+            managed_domain, project_id = _delivery_domain_owner(c, recipient)
             c.execute("insert into message_deliveries(delivery_key,message_id,envelope_recipient,managed_domain,recipient_domain,source_path,received_at,project_id) values(?,?,?,?,?,?,?,?)",
                       (delivery_key, cur.lastrowid, recipient, managed_domain, recipient.split("@", 1)[1], str(p), time.time(), project_id))
             _record_delivery_report(c, msg, cur.lastrowid, recipient, digest)
@@ -338,10 +361,10 @@ def ingest_once():
             count += 1
         except Exception:
             c.rollback()
+            retry_folders.add(str(p.parent))
             logger.exception("failed to ingest Maildir delivery %s", p)
             continue
-    c.commit(); c.close()
-    return count
+    return count, retry_folders
 
 def _retention_days() -> int:
     raw = setting_get("retention_days")
@@ -363,14 +386,14 @@ def _email_storage_bytes() -> int:
     """Return bytes occupied by indexed email copies on disk."""
     total = 0
     for root in (Path("/maildata"), Path("/app-data/raw")):
-        if not root.exists():
-            continue
-        for p in root.rglob("*"):
-            try:
-                if p.is_file():
-                    total += p.stat().st_size
-            except OSError:
-                pass
+        for directory, _, files in os.walk(root):
+            for name in files:
+                try:
+                    info = os.stat(os.path.join(directory, name))
+                    if stat.S_ISREG(info.st_mode):
+                        total += info.st_size
+                except OSError:
+                    pass
     return total
 
 def _remove_message_files(row) -> tuple[int, int, int]:
@@ -401,15 +424,28 @@ def _remove_message_files(row) -> tuple[int, int, int]:
             pass
     return removed_raw, removed_maildir, removed_bytes
 
+def _expired_maildir_paths(root, cutoff):
+    # Inventory without blocking ingest; final age check and removal stay locked.
+    for directory, children, files in os.walk(root):
+        if Path(directory).name != "Maildir":
+            continue
+        children[:] = []
+        for folder in ("new", "cur", "tmp"):
+            try:
+                with os.scandir(os.path.join(directory, folder)) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_file() and entry.stat().st_mtime < cutoff:
+                                yield Path(entry.path)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+
+
 @_serialized_mail_store
-def cleanup_expired_messages(days: int | None = None) -> dict:
-    """Remove expired indexed messages, raw RFC822 files, and Maildir copies."""
-    days = _retention_days() if days is None else max(1, min(int(days), 3650))
-    cutoff = time.time() - days * 86400
-    removed_messages = 0
-    removed_raw = 0
-    removed_maildir = 0
-    removed_bytes = 0
+def _remove_expired_messages(cutoff, expired_files):
+    removed_raw = removed_maildir = removed_bytes = 0
     c = db()
     rows = c.execute(
         "select id,raw_path,source_path from messages where received_at < ?",
@@ -420,53 +456,72 @@ def cleanup_expired_messages(days: int | None = None) -> dict:
         c.execute("delete from message_deliveries where message_id in (select id from messages where received_at < ?)", (cutoff,))
         c.execute("delete from messages where received_at < ?", (cutoff,))
     c.commit()
-    c.close()
     for row in rows:
         raw_count, maildir_count, byte_count = _remove_message_files(row)
         removed_raw += raw_count
         removed_maildir += maildir_count
         removed_bytes += byte_count
-        removed_messages += 1
 
     # Existing rows predate source_path. Remove stale Maildir files by mtime
     # so they cannot be ingested again after their DB rows are deleted.
-    mail_root = Path("/maildata")
-    if mail_root.exists():
-        for folder in ("new", "cur", "tmp"):
-            for p in mail_root.glob(f"*/**/Maildir/{folder}/*"):
-                try:
-                    if p.is_file() and p.stat().st_mtime < cutoff:
-                        size = p.stat().st_size
-                        p.unlink()
-                        removed_maildir += 1
-                        removed_bytes += size
-                except OSError:
-                    pass
-    storage_before = _email_storage_bytes()
-    storage_limit = int(_max_storage_gb() * 1024**3)
-    storage_target = storage_limit // 2
-    size_removed_messages = 0
-    size_removed_bytes = 0
-    if storage_before > storage_limit:
-        c = db()
+    with closing(c):
+        for p in expired_files:
+            try:
+                info = p.stat()
+                if not stat.S_ISREG(info.st_mode) or info.st_mtime >= cutoff:
+                    continue
+                # An old file may have arrived in the index after inventory.
+                if c.execute("select 1 from messages where source_path=? limit 1", (str(p),)).fetchone():
+                    continue
+                p.unlink()
+                removed_maildir += 1
+                removed_bytes += info.st_size
+            except OSError:
+                pass
+    return len(rows), removed_raw, removed_maildir, removed_bytes
+
+
+@_serialized_mail_store
+def _evict_storage_bytes(target_bytes):
+    removed_raw = removed_maildir = removed_bytes = removed_messages = 0
+    with closing(db()) as c:
         size_rows = c.execute(
             "select id,raw_path,source_path from messages order by received_at asc, id asc"
         ).fetchall()
-        c.close()
         for row in size_rows:
-            c = db()
-            c.execute("delete from webhook_outbox where message_id=?", (row["id"],))
-            c.execute("delete from message_deliveries where message_id=?", (row["id"],))
-            c.execute("delete from messages where id=?", (row["id"],))
-            c.commit()
-            c.close()
+            with c:
+                c.execute("delete from webhook_outbox where message_id=?", (row["id"],))
+                c.execute("delete from message_deliveries where message_id=?", (row["id"],))
+                c.execute("delete from messages where id=?", (row["id"],))
             raw_count, maildir_count, byte_count = _remove_message_files(row)
             removed_raw += raw_count
             removed_maildir += maildir_count
-            size_removed_bytes += byte_count
-            size_removed_messages += 1
-            if storage_before - size_removed_bytes <= storage_target:
+            removed_bytes += byte_count
+            removed_messages += 1
+            if removed_bytes >= target_bytes:
                 break
+    return removed_messages, removed_raw, removed_maildir, removed_bytes
+
+
+def cleanup_expired_messages(days: int | None = None) -> dict:
+    """Remove expired indexed messages, raw RFC822 files, and Maildir copies."""
+    with _mail_cleanup_lock:
+        return _cleanup_expired_messages(days)
+
+
+def _cleanup_expired_messages(days):
+    days = _retention_days() if days is None else max(1, min(int(days), 3650))
+    cutoff = time.time() - days * 86400
+    expired_files = list(_expired_maildir_paths(Path("/maildata"), cutoff))
+    removed_messages, removed_raw, removed_maildir, removed_bytes = _remove_expired_messages(cutoff, expired_files)
+    storage_before = _email_storage_bytes()
+    storage_limit = int(_max_storage_gb() * 1024**3)
+    storage_target = storage_limit // 2
+    size_removed_messages = size_removed_bytes = 0
+    if storage_before > storage_limit:
+        size_removed_messages, raw_count, maildir_count, size_removed_bytes = _evict_storage_bytes(storage_before - storage_target)
+        removed_raw += raw_count
+        removed_maildir += maildir_count
     storage_after = _email_storage_bytes()
     result = {
         "days": days,
@@ -1231,9 +1286,14 @@ def _message_content(message) -> dict:
     }
 
 def scanner():
+    scan = MaildirScan(Path("/maildata"))
+    next_cur_scan = 0.0
     while True:
         try:
-            count = ingest_once()
+            include_cur = time.monotonic() >= next_cur_scan
+            count = ingest_once(scan, include_cur=include_cur)
+            if include_cur:
+                next_cur_scan = time.monotonic() + CUR_SCAN_INTERVAL_SECONDS
             if count:
                 logger.info("indexed %d new message(s)", count)
         except Exception:

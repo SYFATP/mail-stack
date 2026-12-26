@@ -396,16 +396,18 @@ class DomainAPITests(unittest.TestCase):
         def mapped(value):
             return mail_root if value == "/maildata" else self.root / "raw" if value == "/app-data/raw" else real_path(value)
         with patch.object(app, "Path", side_effect=mapped), patch.object(app.shutil, "disk_usage", return_value=MagicMock(free=3*1024**3)), patch.object(app, "webhook_queue", queue.SimpleQueue()):
-            self.assertEqual(app.ingest_once(), 2)
-            self.assertEqual(app.ingest_once(), 0)
+            scan = app.MaildirScan(mail_root)
+            self.assertEqual(app.ingest_once(scan), 2)
+            self.assertEqual(app.ingest_once(scan), 0)
             moved = sources[0].parent.parent / "cur" / ("stable-id" if os.name == "nt" else "stable-id:2,S")
             moved.parent.mkdir()
             sources[0].rename(moved)
-            app._last_cur_scan = 0
-            self.assertEqual(app.ingest_once(), 0)
+            self.assertEqual(app.ingest_once(scan, include_cur=False), 0)
+            self.assertEqual(app.ingest_once(scan), 0)
         c = app.db()
         self.assertEqual(c.execute("select count(*) from message_deliveries").fetchone()[0], 2)
         self.assertEqual(c.execute("select count(distinct raw_path) from messages").fetchone()[0], 1)
+        self.assertEqual(c.execute("select source_path from message_deliveries where envelope_recipient='one@example.test'").fetchone()[0], str(moved))
         c.close()
         result = self.request("GET", "/messages?meta=true&recipient=one@example.test").json()
         self.assertEqual(result["total"], 1)
